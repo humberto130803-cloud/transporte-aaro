@@ -1,0 +1,22 @@
+[project]
+name = "facebook-marketplace-finder"
+version = "0.1.0"
+description = "Panama-focused Facebook Marketplace search and watch CLI"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "playwright>=1.47",
+    "click>=8.1",
+    "rich>=13.7",
+    "python-dateutil>=2.9",
+]
+
+[project.scripts]
+mpf = "marketplace_finder.cli:cli"
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
