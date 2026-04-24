@@ -31,16 +31,19 @@ CREATE INDEX IF NOT EXISTS idx_listings_query      ON listings(query);
 CREATE INDEX IF NOT EXISTS idx_listings_price      ON listings(price_value);
 
 CREATE TABLE IF NOT EXISTS saved_searches (
-    name         TEXT PRIMARY KEY,
-    query        TEXT NOT NULL,
-    location     TEXT NOT NULL DEFAULT 'panamacity',
-    min_price    REAL,
-    max_price    REAL,
-    condition    TEXT,
-    sort_by      TEXT,
-    days_listed  INTEGER,
-    created_at   TEXT NOT NULL,
-    last_run_at  TEXT
+    name              TEXT PRIMARY KEY,
+    query             TEXT NOT NULL,
+    location          TEXT NOT NULL DEFAULT 'panamacity',
+    min_price         REAL,
+    max_price         REAL,
+    condition         TEXT,
+    sort_by           TEXT,
+    days_listed       INTEGER,
+    interval_seconds  INTEGER,
+    notify            INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT NOT NULL,
+    last_run_at       TEXT,
+    last_notified_at  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS search_runs (
@@ -61,7 +64,20 @@ class Database:
         self._conn = sqlite3.connect(path, detect_types=sqlite3.PARSE_DECLTYPES)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Idempotent migrations for DBs created by earlier builds."""
+        for ddl in (
+            "ALTER TABLE saved_searches ADD COLUMN interval_seconds INTEGER",
+            "ALTER TABLE saved_searches ADD COLUMN notify INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE saved_searches ADD COLUMN last_notified_at TEXT",
+        ):
+            try:
+                self._conn.execute(ddl)
+            except sqlite3.OperationalError:
+                pass  # column already exists
 
     def close(self) -> None:
         self._conn.close()
@@ -149,8 +165,9 @@ class Database:
     def save_search(self, s: SavedSearch) -> None:
         self._conn.execute(
             "INSERT OR REPLACE INTO saved_searches(name, query, location, min_price, "
-            "max_price, condition, sort_by, days_listed, created_at, last_run_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "max_price, condition, sort_by, days_listed, interval_seconds, notify, "
+            "created_at, last_run_at, last_notified_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 s.name,
                 s.query,
@@ -160,9 +177,19 @@ class Database:
                 s.condition,
                 s.sort_by,
                 s.days_listed,
+                s.interval_seconds,
+                1 if s.notify else 0,
                 s.created_at.isoformat(),
                 s.last_run_at.isoformat() if s.last_run_at else None,
+                s.last_notified_at.isoformat() if s.last_notified_at else None,
             ),
+        )
+        self._conn.commit()
+
+    def mark_search_notified(self, name: str, at: datetime) -> None:
+        self._conn.execute(
+            "UPDATE saved_searches SET last_notified_at = ? WHERE name = ?",
+            (at.isoformat(), name),
         )
         self._conn.commit()
 
@@ -199,6 +226,7 @@ class Database:
 
 
 def _row_to_search(r: sqlite3.Row) -> SavedSearch:
+    keys = r.keys()
     return SavedSearch(
         name=r["name"],
         query=r["query"],
@@ -208,9 +236,30 @@ def _row_to_search(r: sqlite3.Row) -> SavedSearch:
         condition=r["condition"],
         sort_by=r["sort_by"],
         days_listed=r["days_listed"],
+        interval_seconds=r["interval_seconds"] if "interval_seconds" in keys else None,
+        notify=bool(r["notify"]) if "notify" in keys else False,
         created_at=dateparser.isoparse(r["created_at"]),
         last_run_at=dateparser.isoparse(r["last_run_at"]) if r["last_run_at"] else None,
+        last_notified_at=(
+            dateparser.isoparse(r["last_notified_at"])
+            if "last_notified_at" in keys and r["last_notified_at"]
+            else None
+        ),
     )
+
+
+def parse_duration(s: str) -> int:
+    """Return seconds. Accepts '30s', '15m', '1h', '2d', or raw seconds."""
+    s = s.strip().lower()
+    if s.endswith("s") and s[:-1].isdigit():
+        return int(s[:-1])
+    if s.endswith("m") and s[:-1].isdigit():
+        return int(s[:-1]) * 60
+    if s.endswith("h") and s[:-1].isdigit():
+        return int(s[:-1]) * 3600
+    if s.endswith("d") and s[:-1].isdigit():
+        return int(s[:-1]) * 86400
+    return int(s)
 
 
 def parse_since(since: str) -> datetime:

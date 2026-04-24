@@ -11,9 +11,12 @@ from rich.console import Console
 from rich.table import Table
 
 from .browser import interactive_login
-from .db import Database, parse_since
+from .config import load_env
+from .daemon import run_daemon
+from .db import Database, parse_duration, parse_since
 from .locations import DEFAULT_LOCATION, PANAMA_LOCATIONS
 from .models import SavedSearch
+from .notify import NotifyError, TelegramConfig, TelegramNotifier
 from .scraper import fetch_listings
 
 console = Console()
@@ -25,7 +28,21 @@ DB_PATH = DATA_DIR / "marketplace.sqlite"
 
 def _db() -> Database:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    load_env(DATA_DIR)
     return Database(DB_PATH)
+
+
+def _notifier(required: bool = False) -> TelegramNotifier | None:
+    load_env(DATA_DIR)
+    cfg = TelegramConfig.from_env()
+    if not cfg:
+        if required:
+            raise click.ClickException(
+                "Telegram not configured. Set MPF_TELEGRAM_BOT_TOKEN and "
+                "MPF_TELEGRAM_CHAT_ID (see `mpf notify setup`)."
+            )
+        return None
+    return TelegramNotifier(cfg)
 
 
 def _require_session() -> None:
@@ -203,7 +220,13 @@ def watch() -> None:
               type=click.Choice(["new", "used_like_new", "used_good", "used_fair"]))
 @click.option("--sort", "sort_by", default="creation_time_descend", show_default=True)
 @click.option("--days", "days_listed", type=int)
-def watch_add(name, query, location, min_price, max_price, condition, sort_by, days_listed):
+@click.option("--interval", "interval",
+              help="Re-run every e.g. 30m, 1h, 2d. Required for `mpf daemon`.")
+@click.option("--notify/--no-notify", default=True, show_default=True,
+              help="Push new matches to Telegram.")
+def watch_add(name, query, location, min_price, max_price, condition, sort_by,
+              days_listed, interval, notify):
+    interval_seconds = parse_duration(interval) if interval else None
     db = _db()
     try:
         db.save_search(
@@ -216,11 +239,19 @@ def watch_add(name, query, location, min_price, max_price, condition, sort_by, d
                 condition=condition,
                 sort_by=sort_by,
                 days_listed=days_listed,
+                interval_seconds=interval_seconds,
+                notify=notify,
             )
         )
     finally:
         db.close()
-    console.print(f"[green]Saved search:[/] {name}")
+    extras = []
+    if interval_seconds:
+        extras.append(f"every {interval}")
+    if notify:
+        extras.append("notify=on")
+    tag = f" ({', '.join(extras)})" if extras else ""
+    console.print(f"[green]Saved search:[/] {name}{tag}")
 
 
 @watch.command("remove")
@@ -245,16 +276,24 @@ def watch_list() -> None:
     finally:
         db.close()
     t = Table(title="Saved searches", header_style="bold")
-    for col in ("Name", "Query", "Location", "Min", "Max", "Condition", "Last run"):
+    for col in ("Name", "Query", "Location", "Min", "Max", "Every", "Notify", "Last run"):
         t.add_column(col)
     for s in searches:
+        every = ""
+        if s.interval_seconds:
+            every = (
+                f"{s.interval_seconds // 3600}h"
+                if s.interval_seconds >= 3600
+                else f"{s.interval_seconds // 60}m"
+            )
         t.add_row(
             s.name,
             s.query,
             s.location,
             f"{s.min_price:g}" if s.min_price else "",
             f"{s.max_price:g}" if s.max_price else "",
-            s.condition or "",
+            every,
+            "on" if s.notify else "off",
             s.last_run_at.isoformat(timespec="minutes") if s.last_run_at else "never",
         )
     console.print(t)
@@ -265,9 +304,13 @@ def watch_list() -> None:
 @click.option("--max-results", type=int, default=60, show_default=True)
 @click.option("--headless/--headed", default=True)
 @click.option("--json", "as_json", is_flag=True)
-def watch_run(name: str | None, max_results: int, headless: bool, as_json: bool) -> None:
+@click.option("--notify/--no-notify", default=False, show_default=True,
+              help="Push new matches to Telegram (requires env config).")
+def watch_run(name: str | None, max_results: int, headless: bool,
+              as_json: bool, notify: bool) -> None:
     """Run one saved search (or all of them) and print only NEW items."""
     _require_session()
+    notifier = _notifier(required=notify) if notify else None
     db = _db()
     try:
         targets = [db.get_search(name)] if name else db.list_searches()
@@ -292,11 +335,24 @@ def watch_run(name: str | None, max_results: int, headless: bool, as_json: bool)
                 )
             )
             new_ids: list[str] = []
+            new_listings = []
             for lst in listings:
                 if db.upsert_listing(lst):
                     new_ids.append(lst.item_id)
+                    new_listings.append(lst)
             db.mark_search_run(s.name, new_ids, len(listings), datetime.utcnow())
-            new_rows = [lst.to_json() for lst in listings if lst.item_id in set(new_ids)]
+
+            if notifier and s.notify and new_listings:
+                header = f"{s.name} · {s.location}"
+                for lst in new_listings:
+                    try:
+                        notifier.send_listing(lst, header=header)
+                    except NotifyError as e:
+                        console.print(f"[red]notify error:[/] {e}")
+                        break
+                db.mark_search_notified(s.name, datetime.utcnow())
+
+            new_rows = [lst.to_json() for lst in new_listings]
             summary.append(
                 {
                     "name": s.name,
@@ -319,3 +375,107 @@ def watch_run(name: str | None, max_results: int, headless: bool, as_json: bool)
             _render_table(entry["new_items"], title=f"New in '{entry['name']}'")
         else:
             console.print("[dim]No new listings.[/]")
+
+
+# --- daemon -------------------------------------------------------------
+
+
+@cli.command()
+@click.option("--poll", default="30s", show_default=True,
+              help="How often the scheduler checks for due searches.")
+@click.option("--max-results", type=int, default=60, show_default=True)
+@click.option("--headless/--headed", default=True, show_default=True)
+def daemon(poll: str, max_results: int, headless: bool) -> None:
+    """Run saved searches on their schedules and push new items to Telegram.
+
+    Exits on Ctrl+C. Saved searches without `--interval` are ignored.
+    """
+    _require_session()
+    notifier = _notifier(required=False)
+    if notifier is None:
+        console.print(
+            "[yellow]Telegram not configured[/] — daemon will still run saved "
+            "searches and update the local DB, but won't push notifications."
+        )
+    db = _db()
+    try:
+        asyncio.run(
+            run_daemon(
+                db,
+                STORAGE_STATE,
+                notifier,
+                poll_interval=parse_duration(poll),
+                headless=headless,
+                max_results=max_results,
+            )
+        )
+    finally:
+        db.close()
+
+
+# --- notify -------------------------------------------------------------
+
+
+@cli.group()
+def notify() -> None:
+    """Configure / test Telegram notifications."""
+
+
+@notify.command("test")
+def notify_test() -> None:
+    """Send a test message to your Telegram chat."""
+    n = _notifier(required=True)
+    n.ping()
+    console.print("[green]Sent.[/] Check Telegram.")
+
+
+@notify.command("setup")
+def notify_setup() -> None:
+    """Interactive Telegram setup wizard."""
+    console.print(
+        "\n[bold]Telegram setup[/]\n"
+        "1. Open Telegram and message [cyan]@BotFather[/].\n"
+        "2. Send [cyan]/newbot[/], pick a name, pick a username ending in 'bot'.\n"
+        "3. BotFather replies with a [bold]bot token[/] — copy it.\n"
+    )
+    token = click.prompt("Paste your bot token", type=str, hide_input=True).strip()
+    console.print(
+        "\n4. Open your new bot in Telegram and send it any message "
+        "(e.g. [cyan]/start[/] or 'hi').\n"
+    )
+    click.pause("Press any key once you've sent a message to the bot... ")
+
+    cfg = TelegramConfig(bot_token=token, chat_id="0")
+    probe = TelegramNotifier(cfg)
+    try:
+        updates = probe.discover_chat_id()
+    except NotifyError as e:
+        raise click.ClickException(str(e))
+    if not updates:
+        raise click.ClickException(
+            "No messages received by the bot yet. Send it a message and re-run."
+        )
+    chat = updates[-1]
+    chat_id = str(chat["chat_id"])
+    console.print(f"Discovered chat id: [bold]{chat_id}[/] (from {chat.get('from')})")
+
+    env_path = DATA_DIR / ".env"
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    lines = []
+    if env_path.exists():
+        lines = [
+            ln for ln in env_path.read_text(encoding="utf-8").splitlines()
+            if not ln.startswith("MPF_TELEGRAM_")
+        ]
+    lines.append(f"MPF_TELEGRAM_BOT_TOKEN={token}")
+    lines.append(f"MPF_TELEGRAM_CHAT_ID={chat_id}")
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    console.print(f"[green]Saved[/] Telegram config to {env_path}")
+
+    # verify end-to-end
+    real = TelegramNotifier(TelegramConfig(bot_token=token, chat_id=chat_id))
+    try:
+        real.ping()
+        console.print("[green]Test message delivered.[/] You're set.")
+    except NotifyError as e:
+        raise click.ClickException(f"Test failed: {e}")

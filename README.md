@@ -43,7 +43,7 @@ Python 3.10+ required.
 
 ---
 
-## First-time login
+## First-time login (one-time, unavoidable)
 
 ```bash
 mpf login
@@ -52,6 +52,31 @@ mpf login
 A Chromium window opens. Log into Facebook normally (solve 2FA/checkpoints
 if any), then come back to the terminal and press Enter. Your session is
 saved to `data/storage_state.json` (gitignored). Never commit that file.
+
+After this step you never need to touch Facebook again — the daemon runs
+saved searches on your schedule and pushes matches straight to Telegram.
+
+---
+
+## Telegram (so deals come to you)
+
+1. Run the wizard:
+
+   ```bash
+   mpf notify setup
+   ```
+
+   It walks you through creating a bot with @BotFather, asks you to send
+   it one message, auto-discovers your chat id, and writes `data/.env`
+   (gitignored).
+
+2. Sanity-check:
+
+   ```bash
+   mpf notify test
+   ```
+
+   You should see a message in Telegram within a second.
 
 ---
 
@@ -78,16 +103,61 @@ Useful flags:
 ### Saved searches (watches)
 
 ```bash
-mpf watch add pc-gamer --query "rtx 3060" --max-price 800
-mpf watch add fridge   --query "nevera inverter" --max-price 600
+mpf watch add pc-gamer --query "rtx 3060" --max-price 800 --interval 30m
+mpf watch add fridge   --query "nevera inverter" --max-price 600 --interval 1h
 mpf watch list
-mpf watch run                # run all, report only new items
-mpf watch run pc-gamer --json
+mpf watch run                # run all once, print new items
+mpf watch run pc-gamer --notify   # also push to Telegram
 mpf watch remove fridge
 ```
 
 `watch run` stores every seen `item_id` in SQLite, so re-running only reports
-listings that weren't already in the cache.
+listings that weren't already in the cache. The `--interval` flag is what
+the daemon uses to decide when a watch is due for re-running.
+
+### Hands-off mode — the daemon
+
+Run this once in a terminal, a `tmux` session, a `systemd` unit, or a VPS.
+It loops forever, runs each saved search on its own interval, and pushes
+new matches to Telegram.
+
+```bash
+mpf daemon                 # poll every 30s for due searches
+mpf daemon --poll 15s      # check more frequently
+mpf daemon --headed        # watch the browser work (debugging)
+```
+
+Ctrl+C to stop. Every saved search with `--interval` set and `--notify` on
+will deliver new listings to your phone automatically.
+
+**Keep it running as a service (Linux systemd):**
+
+```ini
+# ~/.config/systemd/user/mpf-daemon.service
+[Unit]
+Description=Facebook Marketplace Finder daemon
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/facebook-marketplace-finder
+ExecStart=%h/facebook-marketplace-finder/.venv/bin/mpf daemon
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now mpf-daemon
+journalctl --user -u mpf-daemon -f    # tail logs
+```
+
+**Or just use cron** if you don't want a long-running process:
+
+```cron
+*/30 * * * *  cd ~/facebook-marketplace-finder && .venv/bin/mpf watch run --notify
+```
 
 ### Querying the cache (no network)
 
@@ -111,8 +181,9 @@ mpf locations
 
 ```
 data/
-├── storage_state.json   # your FB session  (gitignored)
-└── marketplace.sqlite   # listings + saved searches  (gitignored)
+├── storage_state.json   # your FB session       (gitignored)
+├── marketplace.sqlite   # listings + searches   (gitignored)
+└── .env                 # Telegram token/chat   (gitignored)
 ```
 
 Change the root with `MPF_DATA_DIR=/some/path mpf ...`.

@@ -37,5 +37,8 @@ class SavedSearch:
     condition: str | None = None  # "new", "used_like_new", "used_good", "used_fair"
     sort_by: str | None = None    # "creation_time_descend", "price_ascend", etc.
     days_listed: int | None = None
+    interval_seconds: int | None = None  # how often the daemon re-runs it
+    notify: bool = False                 # push to Telegram on new matches
     created_at: datetime = field(default_factory=datetime.utcnow)
     last_run_at: datetime | None = None
+    last_notified_at: datetime | None = None
